@@ -34,6 +34,10 @@ FREEZE_WHITELIST=""
 
 EXEMPT_UIDS=""
 THERMAL_TEMP_NODES=""
+CPU_BIG_TEMP_NODES=""
+SOC_BODY_TEMP_NODES=""
+GPU_TEMP_NODES=""
+RET_TEMP=0
 frozen_uids=""
 apps_frozen=0
 sleep_sec=0
@@ -87,7 +91,7 @@ EOF
 
 build_freeze_exempt_uids() {
     EXEMPT_UIDS=" "
-    base_pkgs="com.android.systemui com.anbernic.control com.anbernic.home com.anbernic.keymap com.google.android.inputmethod.latin com.android.inputmethod.latin com.topjohnwu.magisk"
+    base_pkgs="com.android.systemui com.anbernic.control com.anbernic.home com.anbernic.keymap com.google.android.inputmethod.latin com.android.inputmethod.latin com.topjohnwu.magisk com.android.providers.media.module com.android.providers.media com.android.externalstorage"
     target_pkgs=""
 
     for item in $base_pkgs $FREEZE_WHITELIST; do
@@ -251,6 +255,9 @@ apply_boot_tweaks() {
 
 init_thermal_zones() {
     THERMAL_TEMP_NODES=""
+    CPU_BIG_TEMP_NODES=""
+    SOC_BODY_TEMP_NODES=""
+    GPU_TEMP_NODES=""
     for tz in /sys/class/thermal/thermal_zone*; do
         [ -r "$tz/type" ] && [ -r "$tz/temp" ] || continue
         t=""
@@ -260,13 +267,27 @@ init_thermal_zones() {
                 THERMAL_TEMP_NODES="${THERMAL_TEMP_NODES} ${tz}/temp"
                 ;;
         esac
+        case "$t" in
+            cpu-big-core7-*)
+                CPU_BIG_TEMP_NODES="${CPU_BIG_TEMP_NODES} ${tz}/temp"
+                ;;
+        esac
+        case "$t" in
+            soc-top*|soc-bot*|cpu-medium-*|cpu-little-*|cpu-dsu*|gpu1|gpu2)
+                SOC_BODY_TEMP_NODES="${SOC_BODY_TEMP_NODES} ${tz}/temp"
+                ;;
+        esac
+        case "$t" in
+            gpu1|gpu2)
+                GPU_TEMP_NODES="${GPU_TEMP_NODES} ${tz}/temp"
+                ;;
+        esac
     done
 }
 
-get_max_soc_temp() {
-    max_t=0
-    [ -z "$THERMAL_TEMP_NODES" ] && init_thermal_zones
-    for tnode in $THERMAL_TEMP_NODES; do
+read_max_temp_nodes() {
+    RET_TEMP=0
+    for tnode in $1; do
         val=""
         read -r val < "$tnode" 2>/dev/null || continue
         case "$val" in
@@ -275,11 +296,10 @@ get_max_soc_temp() {
         if [ "$val" -ge 15 ] && [ "$val" -lt 200 ]; then
             val=$((val * 1000))
         fi
-        if [ "$val" -ge 1000 ] && [ "$val" -le 125000 ] && [ "$val" -gt "$max_t" ]; then
-            max_t=$val
+        if [ "$val" -ge 1000 ] && [ "$val" -le 125000 ] && [ "$val" -gt "$RET_TEMP" ]; then
+            RET_TEMP=$val
         fi
     done
-    echo "$max_t"
 }
 
 apply_cpu_schedutil() {
@@ -295,13 +315,16 @@ apply_cpu_schedutil() {
 
 apply_profile() {
     state="$1"
+    p7_cap=3350000
+    [ "$in_prime_cool" -eq 1 ] && p7_cap=3000000
     case "$state" in
         thermal_guard)
             w "$FIX_OPP" -1
             w "${GPU_DEV}/max_freq" 900000000
             w "${GED_HAL}/custom_boost_gpu_freq" 64
-            w "${GED_HAL}/dvfs_margin_value" 530
-            w "${GED_HAL}/loading_base_dvfs_step" 4
+            w "${GED_HAL}/dvfs_margin_value" 130
+            w "${GED_HAL}/timer_base_dvfs_margin" 40
+            w "${GED_HAL}/loading_base_dvfs_step" 8
             w "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" 2600000
             w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 2800000
             w "$UFS_GOV" "simple_ondemand"
@@ -322,36 +345,37 @@ apply_profile() {
             w "$UCLAMP_LAT" 0
             ;;
         mode_1)
-            # Balance: unlock 1400 MHz GPU cap, fast schedutil + top-app uclamp (45), idle stays at 265/400 MHz
+            # Balance: unlock 1400 MHz GPU cap, FIXED 55% GED margin (155), fast +16/-1 step (0x0110),
+            # fast schedutil + top-app uclamp (60); idle stays at 265/400 MHz
             w "$CPUIDLE_GOV" "teo"
             w "$FIX_OPP" -1
             w "${GPU_DEV}/max_freq" 1400000000
-            w "${GED_HAL}/dvfs_margin_value" 130
-            w "${GED_HAL}/timer_base_dvfs_margin" 50
-            w "${GED_HAL}/loading_base_dvfs_step" 15
+            w "${GED_HAL}/dvfs_margin_value" 155
+            w "${GED_HAL}/timer_base_dvfs_margin" 65
+            w "${GED_HAL}/loading_base_dvfs_step" 272
             w "${GED_HAL}/custom_boost_gpu_freq" 64
             w "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" 3200000
-            w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 3350000
+            w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" "$p7_cap"
             w "$UFS_GOV" "simple_ondemand"
             apply_cpu_schedutil 1000 400000
-            w "$UCLAMP_TOP" 45
+            w "$UCLAMP_TOP" 60
             w "$UCLAMP_LAT" 1
             ;;
         mode_2)
-            # Game: replace stock CPU performance lock with fast schedutil + uclamp (55) + p4 1.4 GHz floor
-            # Eliminates 56-57 FPS mid-cluster dips without full-clock heat/fan whine
+            # Game: replace stock CPU performance lock with fast schedutil + uclamp (65) + p4 1.4 GHz floor
+            # + FIXED 60% GED margin (160) and +20/-1 step (0x0114)
             w "$CPUIDLE_GOV" "teo"
             w "$FIX_OPP" -1
             w "${GPU_DEV}/max_freq" 1400000000
-            w "${GED_HAL}/dvfs_margin_value" 130
-            w "${GED_HAL}/timer_base_dvfs_margin" 40
-            w "${GED_HAL}/loading_base_dvfs_step" 18
+            w "${GED_HAL}/dvfs_margin_value" 160
+            w "${GED_HAL}/timer_base_dvfs_margin" 70
+            w "${GED_HAL}/loading_base_dvfs_step" 276
             w "${GED_HAL}/custom_boost_gpu_freq" 38
             w "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" 3200000
-            w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 3350000
+            w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" "$p7_cap"
             w "$UFS_GOV" "simple_ondemand"
             apply_cpu_schedutil 1000 1400000
-            w "$UCLAMP_TOP" 55
+            w "$UCLAMP_TOP" 65
             w "$UCLAMP_LAT" 1
             ;;
         mode_0)
@@ -371,15 +395,15 @@ apply_profile() {
             w "$CPUIDLE_GOV" "teo"
             w "$FIX_OPP" -1
             w "${GPU_DEV}/max_freq" 1400000000
-            w "${GED_HAL}/dvfs_margin_value" 130
-            w "${GED_HAL}/timer_base_dvfs_margin" 40
-            w "${GED_HAL}/loading_base_dvfs_step" 18
+            w "${GED_HAL}/dvfs_margin_value" 165
+            w "${GED_HAL}/timer_base_dvfs_margin" 75
+            w "${GED_HAL}/loading_base_dvfs_step" 276
             w "${GED_HAL}/custom_boost_gpu_freq" 64
             w "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" 3200000
-            w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 3350000
+            w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" "$p7_cap"
             w "$UFS_GOV" "simple_ondemand"
             apply_cpu_schedutil 1000 400000
-            w "$UCLAMP_TOP" 60
+            w "$UCLAMP_TOP" 70
             w "$UCLAMP_LAT" 1
             ;;
     esac
@@ -390,12 +414,14 @@ fast_wake_boost() {
         w "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" 2600000
         w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 2800000
     else
+        p7_cap=3350000
+        [ "$in_prime_cool" -eq 1 ] && p7_cap=3000000
         w "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq" 3200000
-        w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 3350000
+        w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" "$p7_cap"
     fi
     w "$UFS_GOV" "simple_ondemand"
     apply_cpu_schedutil 1000 400000
-    w "$UCLAMP_TOP" 45
+    w "$UCLAMP_TOP" 60
     w "$UCLAMP_LAT" 1
 }
 
@@ -471,7 +497,14 @@ calc_target_fan_pwm() {
 last_state=""
 last_amp_state=""
 in_thermal=0
+in_prime_cool=0
+last_prime_cool=0
+hot_ticks=0
+prime_hot_ticks=0
 ema_temp=0
+ema_prime=0
+ema_soc_body=0
+ema_gpu=0
 cur_pwm=0
 fan_owned=0
 tick=0
@@ -562,6 +595,8 @@ while true; do
     run_heavy=0
     if [ "$bright" -le 0 ]; then
         # Screen OFF / sleep: kill fan immediately and restore node access for system
+        hot_ticks=0
+        prime_hot_ticks=0
         if [ -e "$FAN_NODE" ]; then
             if [ "$cur_pwm" -ne 0 ]; then
                 cur_pwm=0
@@ -593,7 +628,16 @@ while true; do
     fi
 
     if [ "$run_heavy" -eq 1 ]; then
-        temp=$(get_max_soc_temp)
+        [ -z "$THERMAL_TEMP_NODES" ] && init_thermal_zones
+        read_max_temp_nodes "$THERMAL_TEMP_NODES"
+        temp=$RET_TEMP
+        read_max_temp_nodes "$CPU_BIG_TEMP_NODES"
+        temp_prime=$RET_TEMP
+        read_max_temp_nodes "$SOC_BODY_TEMP_NODES"
+        temp_body=$RET_TEMP
+        read_max_temp_nodes "$GPU_TEMP_NODES"
+        temp_gpu=$RET_TEMP
+
         if [ "$temp" -gt 0 ]; then
             if [ "$ema_temp" -eq 0 ]; then
                 ema_temp=$temp
@@ -602,11 +646,56 @@ while true; do
                 ema_temp=$(( (ema_temp * 3 + temp) / 4 ))
             fi
         fi
+        if [ "$temp_prime" -gt 0 ]; then
+            if [ "$ema_prime" -eq 0 ]; then
+                ema_prime=$temp_prime
+            else
+                ema_prime=$(( (ema_prime * 3 + temp_prime) / 4 ))
+            fi
+        fi
+        if [ "$temp_body" -gt 0 ]; then
+            if [ "$ema_soc_body" -eq 0 ]; then
+                ema_soc_body=$temp_body
+            else
+                ema_soc_body=$(( (ema_soc_body * 3 + temp_body) / 4 ))
+            fi
+        fi
+        if [ "$temp_gpu" -gt 0 ]; then
+            if [ "$ema_gpu" -eq 0 ]; then
+                ema_gpu=$temp_gpu
+            else
+                ema_gpu=$(( (ema_gpu * 3 + temp_gpu) / 4 ))
+            fi
+        elif [ "$ema_gpu" -gt 0 ]; then
+            ema_gpu=$(( (ema_gpu * 3 + 35000) / 4 ))
+        fi
 
-        if [ "$temp" -ge 85000 ]; then
+        # Stage 2: Full emergency thermal_guard (SoC/GPU sustained heat or hard >=96C spike)
+        if [ "$temp" -ge 96000 ]; then
             in_thermal=1
-        elif [ "$in_thermal" -eq 1 ] && [ "$temp" -lt 80000 ]; then
-            in_thermal=0
+            hot_ticks=2
+        elif [ "$ema_soc_body" -ge 86000 ] || [ "$ema_gpu" -ge 82000 ] || [ "$ema_prime" -ge 93000 ]; then
+            hot_ticks=$((hot_ticks + 1))
+            [ "$hot_ticks" -ge 2 ] && in_thermal=1
+        else
+            hot_ticks=0
+            if [ "$in_thermal" -eq 1 ] && [ "$ema_soc_body" -lt 81000 ] && [ "$ema_gpu" -lt 77000 ] && [ "$ema_prime" -lt 87000 ]; then
+                in_thermal=0
+            fi
+        fi
+
+        # Stage 1: Gentle Prime-core (policy7) ceiling only — does not throttle cold GPU or policy4
+        if [ "$in_thermal" -eq 1 ]; then
+            in_prime_cool=0
+            prime_hot_ticks=0
+        elif [ "$ema_prime" -ge 87000 ] || [ "$temp_prime" -ge 92000 ]; then
+            prime_hot_ticks=$((prime_hot_ticks + 1))
+            [ "$prime_hot_ticks" -ge 2 ] && in_prime_cool=1
+        else
+            prime_hot_ticks=0
+            if [ "$in_prime_cool" -eq 1 ] && [ "$ema_prime" -lt 82000 ]; then
+                in_prime_cool=0
+            fi
         fi
 
         if [ "$bright" -le 0 ]; then
@@ -624,7 +713,16 @@ while true; do
         if [ "$target" != "$last_state" ]; then
             apply_profile "$target"
             last_state="$target"
-        elif [ "$target" = "mode_1" ] || [ "$target" = "mode_2" ]; then
+            last_prime_cool="$in_prime_cool"
+        elif [ "$target" = "mode_1" ] || [ "$target" = "mode_2" ] || [ "$target" = "mode_3" ]; then
+            if [ "$in_prime_cool" -ne "$last_prime_cool" ]; then
+                if [ "$in_prime_cool" -eq 1 ]; then
+                    w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 3000000
+                else
+                    w "/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq" 3350000
+                fi
+                last_prime_cool="$in_prime_cool"
+            fi
             need_reapply=0
             if [ -r "${GPU_DEV}/max_freq" ]; then
                 cur_max=""
@@ -643,6 +741,14 @@ while true; do
                     ''|*[!0-9]*) ;;
                     *) [ "$cur_p4max" -le 700000 ] && need_reapply=1 ;;
                 esac
+            fi
+            expected_margin="155"
+            [ "$target" = "mode_2" ] && expected_margin="160"
+            [ "$target" = "mode_3" ] && expected_margin="165"
+            if [ -r "${GED_HAL}/dvfs_margin_value" ]; then
+                cur_margin=""
+                read -r cur_margin < "${GED_HAL}/dvfs_margin_value" 2>/dev/null || cur_margin=""
+                [ "$cur_margin" != "$expected_margin" ] && need_reapply=1
             fi
             [ "$need_reapply" -eq 1 ] && apply_profile "$target"
         fi

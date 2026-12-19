@@ -1,5 +1,17 @@
 # Changelog (`RG477M-StockFix`)
 
+## v0.1.6
+- **Two-Stage EMA Thermal Protection (No 2s `thermal_guard` Oscillation):**
+  - Replaced raw single-sensor `soc_max >= 85 °C` gating with pre-cached zone groups (`cpu-big-core7-*`, `soc-top*/soc-bot*/cpu-medium-*/cpu-little-*/cpu-dsu*/gpu1/gpu2`, `gpu1/gpu2`) and forkless `read_max_temp_nodes()` + per-group EMA smoothing (`ema_prime`, `ema_soc_body`, `ema_gpu`) with 2-tick (4+ s) debounce.
+  - **Stage 1 (`in_prime_cool`):** sustained Prime-core heat (`ema_prime >= 87 °C` or `temp_prime >= 92 °C`, hysteresis `< 82 °C`) gently caps only `policy7` to `3.0 GHz` without throttling `policy4` or a cold GPU.
+  - **Stage 2 (`thermal_guard`):** full emergency backoff triggers only on sustained SoC/GPU/Prime heat (`ema_soc_body >= 86 °C`, `ema_gpu >= 82 °C`, `ema_prime >= 93 °C`, or instant hard spike `>= 96 °C`), while keeping `dvfs_margin_value=130`, `timer_base_dvfs_margin=40`, and `loading_base_dvfs_step=8` instead of dropping to `530 / 4`.
+- **Tuned GED DVFS & `top-app` `uclamp.min` (Idle Unchanged at 265 / 400 MHz):**
+  - Updated active profiles to `dvfs_margin_value=155/160/165` (FIXED 55/60/65% margin), `timer_base_dvfs_margin=65/70/75`, `loading_base_dvfs_step=272/276/276` (`0x0110`/`0x0114`: +16/+20 OPP up, -1 OPP down), and `top-app uclamp.min=60/65/70` for `mode_1`/`mode_2`/`mode_3`, and added `dvfs_margin_value` checking to `need_reapply`.
+- **Sleep Freezer FUSE Safety:**
+  - Added `com.android.providers.media.module`, `com.android.providers.media`, and `com.android.externalstorage` to `base_pkgs` exemptions so `/sdcard/` FUSE access does not stall when UIDs are frozen during sleep.
+- **Magisk Reboot Button (`action.sh`):**
+  - Added `action.sh` (Magisk Action button on the module card to reboot with a 2s delay) and installation notice in `customize.sh`.
+
 ## v0.1.5
 - **Strict Manual Fan Lock (`fan_mode=3`/`4`):**
   - When manual/custom fan mode is selected, the daemon now takes `chmod 644` ownership of `pwm_fan_set` and holds the exact user-chosen speed (`custom_fan_speed`, `PWM = round(pct * 255 / 100)`) while screen is on (`0 PWM` in sleep), eliminating Anbernic Control's stock `>= 65 °C -> 100% (PWM 255)` jump.
